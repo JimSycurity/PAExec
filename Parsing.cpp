@@ -196,6 +196,7 @@ CommandList gSupportedCommands[] =
 	{L"x", false, false},
 	{L"i", true, false},
 	{L"c", false, false},
+	{L"b", false, false},
 	{L"cnodel", false, false},
 	{L"f", false, false},
 	{L"v", false, false},
@@ -383,6 +384,9 @@ bool ParseCommandLine(Settings& settings, LPCWSTR cmdLine)
 				if(cmdParser.HasKey(L"v"))
 					settings.bCopyIfNewerOrHigherVer = true;
 		}
+
+		if(cmdParser.HasKey(L"b"))
+			settings.bUseBackupSemantics = true;
 
 		if(cmdParser.HasKey(L"d"))
 			settings.bDontWaitForTerminate = true;

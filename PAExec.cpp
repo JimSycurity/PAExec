@@ -114,6 +114,14 @@ int wmain(int argc, wchar_t* argv[], wchar_t* envp[])
 
 		if(ParseCommandLine(settings, ::GetCommandLine()))
 		{
+			if(settings.bUseBackupSemantics && settings.callerSid.IsEmpty())
+			{
+				if(false == GetCurrentUserSidString(settings.callerSid))
+				{
+					Log(L"Warning: Unable to capture caller SID. Backup operator features may fail.", false);
+				}
+			}
+
 			if(gbStop)
 			{
 				exitCode = -11;
@@ -185,6 +193,8 @@ int wmain(int argc, wchar_t* argv[], wchar_t* envp[])
 					Log(StrFormat(L"\r\nConnecting to %s...", shownTargetName), false);
 
 					//ADMIN$ and IPC$ connections will be made as needed in CopyPAExecToRemote and InstallAndStartRemoteService
+					//TODO: Implement a -b switch for the program and if speciied the connection to ADMIN$ will be done using FILE_OPEN_FOR_BACKUP_INTENT and the SeRestorePrivilege.  This will likely also require altering the way the service is remotely started to use a service trigger instead of the SCM.
+					
 
 					__time64_t start = _time64(NULL);
 					//copy myself

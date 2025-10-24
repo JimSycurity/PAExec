@@ -1,6 +1,8 @@
 #include "stdafx.h"
 #include "PAExec.h"
 #include <process.h>
+#include <AclAPI.h>
+#include <Sddl.h>
 
 
 volatile long gInProcessRequests = 0;
@@ -9,6 +11,469 @@ extern CString gLogPath;
 CString GetRemoteServiceName(Settings& settings);
 void SplitUserNameAndDomain(CString user, CString& username, CString& domain);
 CString RemoveDomainFromUserName(CString user);
+
+static bool AddSidAceToAcl(PACL existingDacl, PSID sid, DWORD accessMask, PACL& updatedAcl)
+{
+	updatedAcl = NULL;
+
+	EXPLICIT_ACCESS ea = {0};
+	ea.grfAccessPermissions = accessMask;
+	ea.grfAccessMode = GRANT_ACCESS;
+	ea.grfInheritance = NO_INHERITANCE;
+	ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+	ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+	ea.Trustee.ptstrName = (LPWSTR)sid;
+
+	DWORD res = SetEntriesInAcl(1, &ea, existingDacl, &updatedAcl);
+	if(ERROR_SUCCESS != res)
+	{
+		SetLastError(res);
+		return false;
+	}
+
+	return true;
+}
+
+static bool EnsureBackupPrivileges(Settings& settings)
+{
+	HANDLE hToken = BAD_HANDLE(settings.hUserImpersonated) ? NULL : settings.hUserImpersonated;
+	bool bOk = true;
+	if(false == EnablePrivilege(SE_BACKUP_NAME, hToken))
+	{
+		bOk = false;
+	}
+	if(false == EnablePrivilege(SE_RESTORE_NAME, hToken))
+	{
+		bOk = false;
+	}
+	return bOk;
+}
+
+static bool GrantServiceControlToCaller(SC_HANDLE hService, LPCWSTR serviceName, Settings& settings)
+{
+	if(settings.callerSid.IsEmpty())
+		return true;
+
+	PSID sid = NULL;
+	if(FALSE == ConvertStringSidToSid(settings.callerSid, &sid))
+	{
+		Log(L"Failed converting caller SID string when updating service ACL.", GetLastError());
+		return false;
+	}
+
+	DWORD needed = 0;
+	QueryServiceObjectSecurity(hService, DACL_SECURITY_INFORMATION, NULL, 0, &needed);
+	if(needed == 0)
+	{
+		DWORD gle = GetLastError();
+		LocalFree(sid);
+		Log(StrFormat(L"Failed to query security descriptor size for service %s.", serviceName), gle);
+		return false;
+	}
+
+	std::vector<BYTE> buffer(needed);
+	if(FALSE == QueryServiceObjectSecurity(hService, DACL_SECURITY_INFORMATION, reinterpret_cast<PSECURITY_DESCRIPTOR>(&buffer[0]), needed, &needed))
+	{
+		DWORD gle = GetLastError();
+		LocalFree(sid);
+		Log(StrFormat(L"Failed to query security descriptor for service %s.", serviceName), gle);
+		return false;
+	}
+
+	PSECURITY_DESCRIPTOR pSD = reinterpret_cast<PSECURITY_DESCRIPTOR>(&buffer[0]);
+	BOOL daclPresent = FALSE;
+	BOOL daclDefaulted = FALSE;
+	PACL pDacl = NULL;
+	if(FALSE == GetSecurityDescriptorDacl(pSD, &daclPresent, &pDacl, &daclDefaulted))
+	{
+		DWORD gle = GetLastError();
+		LocalFree(sid);
+		Log(StrFormat(L"Failed to read DACL for service %s.", serviceName), gle);
+		return false;
+	}
+
+	PACL newDacl = NULL;
+	if(false == AddSidAceToAcl(pDacl, sid, SERVICE_ALL_ACCESS, newDacl))
+	{
+		DWORD gle = GetLastError();
+		LocalFree(sid);
+		Log(StrFormat(L"Failed to add caller to service DACL for %s.", serviceName), gle);
+		return false;
+	}
+
+	SECURITY_DESCRIPTOR sdNew;
+	if(FALSE == InitializeSecurityDescriptor(&sdNew, SECURITY_DESCRIPTOR_REVISION))
+	{
+		DWORD gle = GetLastError();
+		LocalFree(sid);
+		LocalFree(newDacl);
+		Log(L"Failed to initialize security descriptor for service ACL update.", gle);
+		return false;
+	}
+
+	if(FALSE == SetSecurityDescriptorDacl(&sdNew, TRUE, newDacl, FALSE))
+	{
+		DWORD gle = GetLastError();
+		LocalFree(sid);
+		LocalFree(newDacl);
+		Log(L"Failed to attach DACL to service security descriptor.", gle);
+		return false;
+	}
+
+	BOOL setOk = SetServiceObjectSecurity(hService, DACL_SECURITY_INFORMATION, &sdNew);
+	DWORD gleSet = GetLastError();
+	LocalFree(sid);
+	LocalFree(newDacl);
+	if(FALSE == setOk)
+	{
+		Log(StrFormat(L"Failed to apply updated DACL to service %s.", serviceName), gleSet);
+		return false;
+	}
+
+	Log(StrFormat(L"Granted caller full control of service %s.", serviceName), false);
+	return true;
+}
+
+static bool GrantServiceRegistryControlToCaller(LPCWSTR remoteServer, LPCWSTR serviceName, Settings& settings)
+{
+	if(settings.callerSid.IsEmpty())
+		return true;
+
+	PSID sid = NULL;
+	if(FALSE == ConvertStringSidToSid(settings.callerSid, &sid))
+	{
+		Log(L"Failed converting caller SID string when updating registry ACL.", GetLastError());
+		return false;
+	}
+
+	LPCWSTR machineName = NULL;
+	CString machineBuffer;
+	if((NULL != remoteServer) && (remoteServer[0] != L'\0'))
+	{
+		machineBuffer = StrFormat(L"\\\\%s", remoteServer);
+		machineName = machineBuffer;
+	}
+
+	if(false == EnsureBackupPrivileges(settings))
+	{
+		LocalFree(sid);
+		return false;
+	}
+
+	HKEY hRoot = NULL;
+	LONG regRes = RegConnectRegistry(machineName, HKEY_LOCAL_MACHINE, &hRoot);
+	if(ERROR_SUCCESS != regRes)
+	{
+		LocalFree(sid);
+		SetLastError(static_cast<DWORD>(regRes));
+		CString msg = StrFormat(L"Failed to connect to registry on %s when updating service ACL.", remoteServer ? remoteServer : L"{local computer}");
+		Log(msg.GetString(), static_cast<DWORD>(regRes));
+		return false;
+	}
+
+	CString keyPath = StrFormat(L"SYSTEM\\CurrentControlSet\\Services\\%s", serviceName);
+	HKEY hServiceKey = NULL;
+	regRes = RegOpenKeyEx(hRoot, keyPath, REG_OPTION_BACKUP_RESTORE | REG_OPTION_OPEN_LINK, READ_CONTROL | WRITE_DAC | KEY_QUERY_VALUE | KEY_SET_VALUE, &hServiceKey);
+	if(ERROR_SUCCESS != regRes)
+	{
+		RegCloseKey(hRoot);
+		LocalFree(sid);
+		SetLastError(static_cast<DWORD>(regRes));
+		CString msg = StrFormat(L"Failed to open registry key for service %s.", serviceName);
+		Log(msg.GetString(), static_cast<DWORD>(regRes));
+		return false;
+	}
+
+	PACL pDacl = NULL;
+	PSECURITY_DESCRIPTOR pSD = NULL;
+	regRes = GetSecurityInfo(hServiceKey, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, &pDacl, NULL, &pSD);
+	if(ERROR_SUCCESS != regRes)
+	{
+		RegCloseKey(hServiceKey);
+		RegCloseKey(hRoot);
+		LocalFree(sid);
+		if(pSD)
+			LocalFree(pSD);
+		SetLastError(static_cast<DWORD>(regRes));
+		CString msg = StrFormat(L"Failed to query registry security for service %s.", serviceName);
+		Log(msg.GetString(), static_cast<DWORD>(regRes));
+		return false;
+	}
+
+	PACL newDacl = NULL;
+	if(false == AddSidAceToAcl(pDacl, sid, KEY_ALL_ACCESS, newDacl))
+	{
+		DWORD gle = GetLastError();
+		if(pSD)
+			LocalFree(pSD);
+		RegCloseKey(hServiceKey);
+		RegCloseKey(hRoot);
+		LocalFree(sid);
+		SetLastError(gle);
+		CString msg = StrFormat(L"Failed to add caller to registry DACL for service %s.", serviceName);
+		Log(msg.GetString(), gle);
+		return false;
+	}
+
+	regRes = SetSecurityInfo(hServiceKey, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, newDacl, NULL);
+	DWORD gleSet = static_cast<DWORD>(regRes);
+	if(newDacl)
+		LocalFree(newDacl);
+	if(pSD)
+		LocalFree(pSD);
+	RegCloseKey(hServiceKey);
+	RegCloseKey(hRoot);
+	LocalFree(sid);
+
+	if(ERROR_SUCCESS != regRes)
+	{
+		SetLastError(gleSet);
+		CString msg = StrFormat(L"Failed to write registry security for service %s.", serviceName);
+		Log(msg.GetString(), gleSet);
+		return false;
+	}
+
+	CString successMsg = StrFormat(L"Granted caller full control of registry key for service %s.", serviceName);
+	Log(successMsg.GetString(), false);
+	return true;
+}
+
+static bool GrantScmAccessToCaller(LPCWSTR remoteServer, Settings& settings)
+{
+	if(settings.callerSid.IsEmpty())
+		return false;
+
+	if(false == EnsureBackupPrivileges(settings))
+		return false;
+
+	PSID sid = NULL;
+	if(FALSE == ConvertStringSidToSid(settings.callerSid, &sid))
+	{
+		Log(L"Failed converting caller SID string when updating SCM ACL.", GetLastError());
+		return false;
+	}
+
+	LPCWSTR machineName = NULL;
+	CString machineBuffer;
+	if((NULL != remoteServer) && (remoteServer[0] != L'\0') && (0 != wcscmp(remoteServer, L".")))
+	{
+		machineBuffer = StrFormat(L"\\\\%s", remoteServer);
+		machineName = machineBuffer;
+	}
+
+	HKEY hRoot = NULL;
+	LONG regRes = RegConnectRegistry(machineName, HKEY_LOCAL_MACHINE, &hRoot);
+	if(ERROR_SUCCESS != regRes)
+	{
+		LocalFree(sid);
+		Log(StrFormat(L"Failed to connect to registry on %s when updating SCM ACL.", remoteServer ? remoteServer : L"{local computer}"), static_cast<DWORD>(regRes));
+		return false;
+	}
+
+	CString keyPath = L"SYSTEM\\CurrentControlSet\\Control\\SecurePipeServers\\SCM";
+	HKEY hKey = NULL;
+	regRes = RegOpenKeyEx(hRoot, keyPath, REG_OPTION_BACKUP_RESTORE | REG_OPTION_OPEN_LINK, READ_CONTROL | WRITE_DAC, &hKey);
+	if(ERROR_SUCCESS != regRes)
+	{
+		RegCloseKey(hRoot);
+		LocalFree(sid);
+		Log(StrFormat(L"Failed to open SCM security key on %s.", remoteServer ? remoteServer : L"{local computer}"), static_cast<DWORD>(regRes));
+		return false;
+	}
+
+	PACL pDacl = NULL;
+	PSECURITY_DESCRIPTOR pSD = NULL;
+	regRes = GetSecurityInfo(hKey, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, &pDacl, NULL, &pSD);
+	if(ERROR_SUCCESS != regRes)
+	{
+		RegCloseKey(hKey);
+		RegCloseKey(hRoot);
+		LocalFree(sid);
+		Log(StrFormat(L"Failed to query SCM security descriptor on %s.", remoteServer ? remoteServer : L"{local computer}"), static_cast<DWORD>(regRes));
+		return false;
+	}
+
+	PACL pNewDacl = NULL;
+	if(false == AddSidAceToAcl(pDacl, sid, KEY_ALL_ACCESS, pNewDacl))
+	{
+		DWORD gle = GetLastError();
+		if(pSD)
+			LocalFree(pSD);
+		RegCloseKey(hKey);
+		RegCloseKey(hRoot);
+		LocalFree(sid);
+		Log(StrFormat(L"Failed to add caller to SCM DACL on %s.", remoteServer ? remoteServer : L"{local computer}"), gle);
+		return false;
+	}
+
+	regRes = SetSecurityInfo(hKey, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, pNewDacl, NULL);
+	DWORD gleSet = static_cast<DWORD>(regRes);
+	if(pNewDacl)
+		LocalFree(pNewDacl);
+	if(pSD)
+		LocalFree(pSD);
+	RegCloseKey(hKey);
+	RegCloseKey(hRoot);
+	LocalFree(sid);
+
+	if(ERROR_SUCCESS != regRes)
+	{
+		Log(StrFormat(L"Failed to update SCM security descriptor on %s.", remoteServer ? remoteServer : L"{local computer}"), gleSet);
+		return false;
+	}
+
+	Log(StrFormat(L"Granted caller access to SCM on %s.", remoteServer ? remoteServer : L"{local computer}"), false);
+	return true;
+}
+
+static bool TryCopyWithBackupSemantics(Settings& settings, LPCWSTR srcPath, LPCWSTR destPath, DWORD& errorOut)
+{
+	errorOut = ERROR_SUCCESS;
+
+	if(false == EnsureBackupPrivileges(settings))
+	{
+		errorOut = GetLastError();
+		if(ERROR_SUCCESS == errorOut)
+			errorOut = ERROR_PRIVILEGE_NOT_HELD;
+		SetLastError(errorOut);
+		return false;
+	}
+
+	DWORD srcShare = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+	DWORD srcFlags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_BACKUP_SEMANTICS | FILE_OPEN_FOR_BACKUP_INTENT;
+
+	HANDLE hSrc = CreateFile(srcPath,
+							 GENERIC_READ,
+							 srcShare,
+							 NULL,
+							 OPEN_EXISTING,
+							 srcFlags,
+							 NULL);
+	if(BAD_HANDLE(hSrc))
+	{
+		errorOut = GetLastError();
+		SetLastError(errorOut);
+		return false;
+	}
+
+	DWORD destShare = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+	DWORD destFlags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_BACKUP_SEMANTICS | FILE_OPEN_FOR_BACKUP_INTENT;
+
+	HANDLE hDest = CreateFile(destPath,
+							  GENERIC_WRITE,
+							  destShare,
+							  NULL,
+							  CREATE_ALWAYS,
+							  destFlags,
+							  NULL);
+	if(BAD_HANDLE(hDest))
+	{
+		errorOut = GetLastError();
+		CloseHandle(hSrc);
+		SetLastError(errorOut);
+		return false;
+	}
+
+	FILETIME ftCreate = {0}, ftAccess = {0}, ftWrite = {0};
+	GetFileTime(hSrc, &ftCreate, &ftAccess, &ftWrite);
+
+	const DWORD BUFFER_SIZE = 1 << 16;
+	BYTE buffer[BUFFER_SIZE] = {0};
+	DWORD bytesRead = 0;
+	bool bSuccess = true;
+
+	while(bSuccess)
+	{
+		if(!ReadFile(hSrc, buffer, BUFFER_SIZE, &bytesRead, NULL))
+		{
+			errorOut = GetLastError();
+			bSuccess = false;
+			break;
+		}
+
+		if(0 == bytesRead)
+			break;
+
+		DWORD bytesWritten = 0;
+		if(!WriteFile(hDest, buffer, bytesRead, &bytesWritten, NULL) || (bytesWritten != bytesRead))
+		{
+			errorOut = GetLastError();
+			bSuccess = false;
+			break;
+		}
+	}
+
+	if(bSuccess)
+	{
+		SetFileTime(hDest, &ftCreate, &ftAccess, &ftWrite);
+		FlushFileBuffers(hDest);
+		CloseHandle(hDest);
+		CloseHandle(hSrc);
+		SetLastError(ERROR_SUCCESS);
+		return true;
+	}
+
+	CloseHandle(hDest);
+	CloseHandle(hSrc);
+	DeleteFile(destPath);
+	if(errorOut == ERROR_SUCCESS)
+		errorOut = GetLastError();
+	SetLastError(errorOut);
+	return false;
+}
+
+static bool CopyFileConsideringBackup(Settings& settings, LPCWSTR srcPath, LPCWSTR destPath)
+{
+	if(settings.bUseBackupSemantics)
+	{
+		DWORD backupErr = ERROR_SUCCESS;
+		if(TryCopyWithBackupSemantics(settings, srcPath, destPath, backupErr))
+			return true;
+
+		if(backupErr != ERROR_SUCCESS)
+			Log(StrFormat(L"Backup copy attempt failed for [%s] to [%s]. Falling back to standard copy.", srcPath, destPath), backupErr);
+	}
+
+	if(CopyFile(srcPath, destPath, FALSE))
+	{
+		SetLastError(ERROR_SUCCESS);
+		return true;
+	}
+
+	DWORD gle = GetLastError();
+	SetLastError(gle);
+	return false;
+}
+
+static bool TryDeleteWithBackupSemantics(Settings& settings, LPCWSTR path)
+{
+	if(false == settings.bUseBackupSemantics)
+		return false;
+
+	if(false == EnsureBackupPrivileges(settings))
+	{
+		SetLastError(GetLastError());
+		return false;
+	}
+
+	HANDLE hFile = CreateFile(path,
+							  DELETE,
+							  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+							  NULL,
+							  OPEN_EXISTING,
+							  FILE_FLAG_BACKUP_SEMANTICS | FILE_OPEN_FOR_BACKUP_INTENT | FILE_FLAG_DELETE_ON_CLOSE,
+							  NULL);
+	if(BAD_HANDLE(hFile))
+	{
+		DWORD gle = GetLastError();
+		SetLastError(gle);
+		return false;
+	}
+
+	CloseHandle(hFile);
+	SetLastError(ERROR_SUCCESS);
+	return true;
+}
 
 bool EstablishConnection(Settings& settings, LPCTSTR lpszRemote, LPCTSTR lpszResource, bool bConnect)
 {
@@ -106,6 +571,12 @@ bool EstablishConnection(Settings& settings, LPCTSTR lpszRemote, LPCTSTR lpszRes
 
 void DeletePAExecFromRemote(LPCWSTR targetComputer, Settings& settings)
 {
+	if(settings.bUseBackupSemantics)
+	{
+		Log(L"Skipping remote service binary cleanup (backup mode troubleshooting).", false);
+		return;
+	}
+
 	CString dest = StrFormat(L"\\\\%s\\%s\\%s", targetComputer, settings.targetShare, GetRemoteServiceName(settings) + CString(L".exe"));
 	if(0 == wcscmp(targetComputer, L"."))
 	{
@@ -120,9 +591,20 @@ void DeletePAExecFromRemote(LPCWSTR targetComputer, Settings& settings)
 		ImpersonateLoggedOnUser(settings.hUserImpersonated);
 
 	int tryCount = 0;
-	while(FALSE == DeleteFile(dest))
+	while(true)
 	{
+		if(DeleteFile(dest))
+			break;
+
 		DWORD gle = GetLastError();
+
+		if(settings.bUseBackupSemantics)
+		{
+			if(TryDeleteWithBackupSemantics(settings, dest))
+				break;
+			gle = GetLastError();
+		}
+
 		if(++tryCount < 70)
 		{
 			Sleep(100);
@@ -133,6 +615,7 @@ void DeletePAExecFromRemote(LPCWSTR targetComputer, Settings& settings)
 	}
 }
 
+// TODO: Add a method to connect to the remote host using the FILE_OPEN_FOR_BACKUP_INTENT flag along with enabling the SeRestorePrivilege when a -b switch is included
 bool CopyPAExecToRemote(Settings& settings, LPCWSTR targetComputer)
 {
 	CString remoteExeName = GetRemoteServiceName(settings);
@@ -167,7 +650,8 @@ bool CopyPAExecToRemote(Settings& settings, LPCWSTR targetComputer)
 	}
 
 	//trying really hard above to not get failed logins in the Event Log but CopyFile seems intent on trying other connections besides what we've provided :(
-	if((FALSE == CopyFile(myPath, dest, FALSE)) && (false == settings.bNeedToDetachFromAdmin))
+	bool bCopied = CopyFileConsideringBackup(settings, myPath, dest);
+	if((false == bCopied) && (false == settings.bNeedToDetachFromAdmin))
 	{
 		DWORD gle = GetLastError();
 
@@ -178,9 +662,17 @@ bool CopyPAExecToRemote(Settings& settings, LPCWSTR targetComputer)
 	}
 	else
 	{
+		if(false == bCopied)
+		{
+			if (!BAD_HANDLE(settings.hUserImpersonated))
+				RevertToSelf();
+			return true;
+		}
+
 		if (!BAD_HANDLE(settings.hUserImpersonated))
 			RevertToSelf();
 		settings.bNeedToDeleteServiceFile = true;
+		Log(StrFormat(L"Copied [%s] to [%s] using %s semantics.", myPath, dest, settings.bUseBackupSemantics ? L"backup" : L"standard"), false);
 	}
 
 	return true;
@@ -214,6 +706,9 @@ void StopAndDeleteRemoteService(LPCWSTR remoteServer, Settings& settings)
 	//should already have a connection if one was needed
 	if(!BAD_HANDLE(settings.hUserImpersonated))
 		ImpersonateLoggedOnUser(settings.hUserImpersonated);
+
+	if(settings.bUseBackupSemantics)
+		GrantScmAccessToCaller(remoteServer, settings);
 
 	SC_HANDLE hSCM = ::OpenSCManager(remoteServer, NULL, SC_MANAGER_ALL_ACCESS);
 	DWORD gle = GetLastError();
@@ -281,6 +776,14 @@ bool InstallAndStartRemoteService(LPCWSTR remoteServer, Settings& settings)
 	if(!BAD_HANDLE(settings.hUserImpersonated))
 		ImpersonateLoggedOnUser(settings.hUserImpersonated);
 
+	if(settings.bUseBackupSemantics)
+	{
+		if(false == GrantScmAccessToCaller(remoteServer, settings))
+		{
+			Log(L"Warning: Failed to grant SCM access to caller; continuing with original attempt.", true);
+		}
+	}
+
 	SC_HANDLE hSCM = ::OpenSCManager(remoteServer, NULL, SC_MANAGER_ALL_ACCESS);
 	DWORD gle = GetLastError();
 	
@@ -323,6 +826,8 @@ bool InstallAndStartRemoteService(LPCWSTR remoteServer, Settings& settings)
 			svcExePath += remoteServiceName + L".exe";
 		}
 		svcExePath += L" -service"; //so it knows it is the service when it starts
+		if(settings.bUseBackupSemantics)
+			svcExePath += L" -backupsvc";
 
 		hService = ::CreateService(
 						hSCM, remoteServiceName, remoteServiceName,
@@ -342,6 +847,29 @@ bool InstallAndStartRemoteService(LPCWSTR remoteServer, Settings& settings)
 			return false;
 		}
 		settings.bNeedToDeleteService = true;
+	}
+
+	if(settings.bUseBackupSemantics)
+	{
+		if(false == GrantServiceControlToCaller(hService, remoteServiceName, settings))
+		{
+			DWORD gle = GetLastError();
+			::CloseServiceHandle(hService);
+			::CloseServiceHandle(hSCM);
+			RevertToSelf();
+			Log(StrFormat(L"Failed to grant caller permissions on service %s.", remoteServiceName), gle);
+			return false;
+		}
+
+		if(false == GrantServiceRegistryControlToCaller(remoteServer, remoteServiceName, settings))
+		{
+			DWORD gle = GetLastError();
+			::CloseServiceHandle(hService);
+			::CloseServiceHandle(hSCM);
+			RevertToSelf();
+			Log(StrFormat(L"Failed to grant caller permissions on registry key for service %s.", remoteServiceName), gle);
+			return false;
+		}
 	}
 
 	if(gbStop)
@@ -665,7 +1193,7 @@ bool SendFilesToRemote(LPCWSTR remoteServer, Settings& settings, HANDLE& hPipe)
 			if(!BAD_HANDLE(settings.hUserImpersonated))
 				ImpersonateLoggedOnUser(settings.hUserImpersonated);
 
-			if(FALSE == CopyFile(src, dest, FALSE))
+			if(false == CopyFileConsideringBackup(settings, src, dest))
 			{
 				DWORD gle = GetLastError();
 				

@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "PAExec.h"
+#include <sddl.h>
 
 extern bool gbODS;
 extern CString gLogPath;
@@ -156,10 +157,23 @@ bool EnablePrivilege(LPCWSTR privilegeStr, HANDLE hToken /* = NULL */)
 
 	if(NULL == hToken)
 	{
-		if(!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken))
+		HANDLE hThread = GetCurrentThread();
+		if(!OpenThreadToken(hThread, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, TRUE, &hToken))
 		{
-			Log(StrFormat(L"Failed to open process to enable privilege %s", privilegeStr), false);
-			return false;
+			DWORD gle = GetLastError();
+			if(gle == ERROR_NO_TOKEN)
+			{
+				if(!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken))
+				{
+					Log(StrFormat(L"Failed to open process to enable privilege %s", privilegeStr), false);
+					return false;
+				}
+			}
+			else
+			{
+				Log(StrFormat(L"Failed to open thread token to enable privilege %s", privilegeStr), gle);
+				return false;
+			}
 		}
 		bCloseToken = true;
 	}
@@ -191,6 +205,51 @@ bool EnablePrivilege(LPCWSTR privilegeStr, HANDLE hToken /* = NULL */)
 	if(bCloseToken)
 		CloseHandle (hToken);
 
+	return true;
+}
+
+bool GetCurrentUserSidString(CString& sidOut)
+{
+	sidOut.Empty();
+
+	HANDLE hToken = NULL;
+	if(!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken))
+	{
+		Log(L"Failed to open process token to query caller SID.", GetLastError());
+		return false;
+	}
+
+	DWORD needed = 0;
+	GetTokenInformation(hToken, TokenUser, NULL, 0, &needed);
+	if(0 == needed)
+	{
+		DWORD gle = GetLastError();
+		CloseHandle(hToken);
+		Log(L"Failed querying token size for caller SID.", gle);
+		return false;
+	}
+
+	std::vector<BYTE> buffer(needed);
+	if(FALSE == GetTokenInformation(hToken, TokenUser, &buffer[0], needed, &needed))
+	{
+		DWORD gle = GetLastError();
+		CloseHandle(hToken);
+		Log(L"Failed to retrieve caller SID.", gle);
+		return false;
+	}
+
+	CloseHandle(hToken);
+
+	PTOKEN_USER pUser = reinterpret_cast<PTOKEN_USER>(&buffer[0]);
+	LPWSTR pSidString = NULL;
+	if(FALSE == ConvertSidToStringSid(pUser->User.Sid, &pSidString))
+	{
+		Log(L"Failed to convert caller SID to string.", GetLastError());
+		return false;
+	}
+
+	sidOut = pSidString;
+	LocalFree(pSidString);
 	return true;
 }
 

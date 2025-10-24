@@ -10,6 +10,7 @@
 #include "stdafx.h"
 #include "PAExec.h"
 #include <process.h>
+#include <sddl.h>
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -23,6 +24,7 @@ bool gbStop = false;
 SERVICE_STATUS_HANDLE ghService = NULL;
 SERVICE_STATUS gServiceStatus = {0};
 static bool gbDevOnlyDebug = false;
+static bool gbBackupPipeSecurity = false;
 bool gbInService = false;
 extern volatile long gInProcessRequests;
 
@@ -210,6 +212,25 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR* lpszArgv)
 	// with that client, and the loop is repeated. 
 	while(false == gbStop)
 	{ 
+		PSECURITY_DESCRIPTOR pPipeSD = NULL;
+		SECURITY_ATTRIBUTES pipeSA = {0};
+		SECURITY_ATTRIBUTES* pPipeAttrib = NULL;
+
+		if(gbBackupPipeSecurity)
+		{
+			if(ConvertStringSecurityDescriptorToSecurityDescriptor(L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)", SDDL_REVISION_1, &pPipeSD, NULL))
+			{
+				pipeSA.nLength = sizeof(pipeSA);
+				pipeSA.lpSecurityDescriptor = pPipeSD;
+				pipeSA.bInheritHandle = FALSE;
+				pPipeAttrib = &pipeSA;
+			}
+			else
+			{
+				Log(L"PAExec failed to build pipe security descriptor for backup mode.", GetLastError());
+			}
+		}
+
 		HANDLE hPipe = CreateNamedPipe( 
 							pipename,             // pipe name 
 							PIPE_ACCESS_DUPLEX,       // read/write access 
@@ -220,7 +241,10 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR* lpszArgv)
 							BUFF_SIZE_HINT,           // output buffer size 
 							BUFF_SIZE_HINT,           // input buffer size 
 							0,                        // client time-out 
-							NULL);                    // default security attribute 
+							pPipeAttrib);             // security attribute 
+
+		if(pPipeSD)
+			LocalFree(pPipeSD);
 
 		if (BAD_HANDLE(hPipe)) 
 		{
@@ -271,6 +295,7 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR* lpszArgv)
 DWORD StartLocalService(CCmdLineParser& cmdParser)
 {
 	gbDevOnlyDebug = cmdParser.HasKey(L"dbg");
+	gbBackupPipeSecurity = cmdParser.HasKey(L"backupsvc");
 	gbInService = true;
 
 	SERVICE_TABLE_ENTRY st[] =

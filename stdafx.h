@@ -44,6 +44,10 @@
 #include <vector>
 #include "CmdLineParser.h"
 
+#ifndef FILE_OPEN_FOR_BACKUP_INTENT
+#define FILE_OPEN_FOR_BACKUP_INTENT 0x00004000
+#endif
+
 extern bool gbODS;
 extern bool gbStop;
 extern bool gbInService;
@@ -140,6 +144,7 @@ public:
 		bCopyFiles = false; 
 		bForceCopy = false; 
 		bCopyIfNewerOrHigherVer = false; 
+		bUseBackupSemantics = false;
 		bDontWaitForTerminate = false; 
 		bDontLoadProfile = false; 
 		bRunElevated = false;
@@ -169,11 +174,12 @@ public:
 		sessionToInteractWith = (DWORD)-1; //not initialized
 		targetShare = L"ADMIN$";
 		targetSharePath = L"%SYSTEMROOT%";
+		callerSid.Empty();
 	}
 
 	void Serialize(RemMsg& msg, bool bSave)
 	{
-#define CUR_SERIALIZE_VERSION 1
+#define CUR_SERIALIZE_VERSION 2
 		if(bSave)
 		{
 			msg << (DWORD)CUR_SERIALIZE_VERSION;
@@ -183,6 +189,7 @@ public:
 			msg << bCopyFiles;
 			msg << bForceCopy;
 			msg << bCopyIfNewerOrHigherVer;
+			msg << bUseBackupSemantics;
 			msg << bDontWaitForTerminate;
 			msg << bDontLoadProfile;
 			msg << sessionToInteractWith; 
@@ -243,6 +250,10 @@ public:
 			msg >> bCopyFiles;
 			msg >> bForceCopy;
 			msg >> bCopyIfNewerOrHigherVer;
+			if(version >= 2)
+				msg >> bUseBackupSemantics;
+			else
+				bUseBackupSemantics = false;
 			msg >> bDontWaitForTerminate;
 			msg >> bDontLoadProfile;
 			msg >> sessionToInteractWith; 
@@ -301,6 +312,7 @@ public:
 	bool bCopyFiles;
 	bool bForceCopy;
 	bool bCopyIfNewerOrHigherVer;
+	bool bUseBackupSemantics;
 	bool bDontWaitForTerminate;
 	bool bDontLoadProfile;
 	DWORD sessionToInteractWith; 
@@ -345,6 +357,7 @@ public:
 	CString serviceName;
 	CString targetShare;
 	CString targetSharePath;
+	CString callerSid;
 };
 
 class ListenParam
@@ -407,4 +420,5 @@ void DuplicateTokenToIncreaseRights(HANDLE& h, LPCSTR file, int line);
 bool ReadTextFile(LPCWSTR fileName, CString& content);
 CString ExpandToFullPath(LPCWSTR path);
 BOOL IsLocalSystem();
+bool GetCurrentUserSidString(CString& sidOut);
 
